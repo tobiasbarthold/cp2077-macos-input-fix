@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+"""
+cp2077-slide-fix — Fix Cyberpunk 2077 (macOS) slide camera lock/snap-back and
+diagnose synchronous macOS CGEventTap input stalls under Game Mode.
+
+Usage:
+  cp2077-slide-fix status      Show current Slide camera settings in tweakdb.bin
+  cp2077-slide-fix v1          Minimal fix: fppCameraParamSets.Slide.headingLocked = False
+  cp2077-slide-fix v2          Full fix: use 'Default' camera params for slide/slideFall/slideAfterFall
+  cp2077-slide-fix restore     Restore original vanilla values in tweakdb.bin
+  cp2077-slide-fix check-taps  List active macOS CGEventTaps and flag synchronous (opts=0) input hooks
+"""
+
+import ctypes
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import zlib
+
+DEFAULT_TDB = os.path.expanduser(
+    "~/Library/Application Support/Steam/steamapps/common/Cyberpunk 2077/r6/cache/tweakdb.bin"
+)
+
+SLIDE_HEADING_KEY = "fppCameraParamSets.Slide.headingLocked"
+SLIDE_PITCH_MIN_KEY = "fppCameraParamSets.Slide.pitchMin"
+SLIDE_CAM_KEYS = [
+    "playerStateMachineLocomotion.slide.onEnterCameraParamsName",
+    "playerStateMachineLocomotion.slideFall.onEnterCameraParamsName",
+    "playerStateMachineLocomotion.slideAfterFall.onEnterCameraParamsName",
+]
+
+
+def fnv1a64(s: str) -> int:
+    h = 0xCBF29CE484222325
+    for b in s.encode("utf-8"):
+        h ^= b
+        h = (h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def tdbid_u64(s: str) -> int:
+    b = s.encode("utf-8")
+    return (zlib.crc32(b) & 0xFFFFFFFF) | (len(b) << 32)
+
+
+def read_vlq_str(buf: bytes, p: int):
+    b = buf[p]
+    p += 1
+    neg = (b & 0x80) != 0
+    val = b & 0x3F
+    if b & 0x40:
+        shift = 6
+        while True:
+            b2 = buf[p]
+            p += 1
+            val |= (b2 & 0x7F) << shift
+            shift += 7
+            if not (b2 & 0x80):
+                break
+    if neg:
+        return buf[p : p + val].decode("utf-8", "replace"), p + val
+    return buf[p : p + val * 2].decode("utf-16le", "replace"), p + val * 2
+
+
+def parse_pools(data: bytes):
+    magic, blob_ver, _tdb_ver, _checksum, flats_off = struct.unpack_from("<5I", data, 0)
+    if magic != 0x0BB1DB47 or blob_ver != 8:
+        raise RuntimeError(f"Unsupported tweakdb.bin header (magic=0x{magic:x}, blob={blob_ver})")
+
+    num_types = struct.unpack_from("<I", data, flats_off)[0]
+    wanted_types = {fnv1a64(t): t for t in ("Bool", "Float", "CName")}
+    pools = {}
+    pos = flats_off + 4
+    for _ in range(num_types):
+        th, nvals, nkeys, poff = struct.unpack_from("<QIII", data, pos)
+        pos += 20
+        if th in wanted_types:
+            pools[wanted_types[th]] = (nvals, nkeys, poff)
+
+    wanted_ids = {
+        tdbid_u64(k): k
+        for k in [SLIDE_HEADING_KEY, SLIDE_PITCH_MIN_KEY, *SLIDE_CAM_KEYS]
+    }
+    found = {}
+    pool_vals = {}
+
+    for tname in ("Bool", "Float", "CName"):
+        _, _, poff = pools[tname]
+        p = poff
+        nv = struct.unpack_from("<I", data, p)[0]
+        p += 4
+        vals = []
+        for _ in range(nv):
+            if tname == "Float":
+                vals.append(struct.unpack_from("<f", data, p)[0])
+                p += 4
+            elif tname == "Bool":
+                vals.append(bool(data[p]))
+                p += 1
+            elif tname == "CName":
+                s, p = read_vlq_str(data, p)
+                vals.append(s)
+        pool_vals[tname] = vals
+        nk = struct.unpack_from("<I", data, p)[0]
+        p += 4
+        for _ in range(nk):
+            kid, vidx = struct.unpack_from("<QI", data, p)
+            if kid in wanted_ids:
+                found[wanted_ids[kid]] = (tname, p + 8, vidx, vals[vidx])
+            p += 12
+
+    return found, pool_vals
+
+
+def print_status(found):
+    hl = found[SLIDE_HEADING_KEY][3]
+    pm = found[SLIDE_PITCH_MIN_KEY][3]
+    cams = [found[k][3] for k in SLIDE_CAM_KEYS]
+    if all(c == "Default" for c in cams):
+        mode = "v2 (Default camera during slide)"
+    elif hl is False and all(c == "Slide" for c in cams):
+        mode = "v1 (Slide camera with headingLocked = False)"
+    elif hl is True and all(c == "Slide" for c in cams):
+        mode = "original (Vanilla Cyberpunk)"
+    else:
+        mode = "custom"
+    print(f"Current mode: {mode}")
+    print(f"  {SLIDE_HEADING_KEY} = {hl}")
+    print(f"  {SLIDE_PITCH_MIN_KEY} = {pm}")
+    for k in SLIDE_CAM_KEYS:
+        print(f"  {k} = {found[k][3]!r}")
+
+
+def apply_mode(tdb_path: str, mode: str):
+    bak_path = tdb_path + ".orig"
+    with open(tdb_path, "rb") as f:
+        cur_data = f.read()
+
+    if not os.path.exists(bak_path):
+        shutil.copy2(tdb_path, bak_path)
+        print(f"Created backup: {bak_path}")
+    elif os.path.getsize(bak_path) != len(cur_data):
+        shutil.copy2(tdb_path, bak_path)
+        print(f"Game update detected — refreshed backup: {bak_path}")
+
+    with open(bak_path, "rb") as f:
+        buf = bytearray(f.read())
+
+    found, pool_vals = parse_pools(bytes(buf))
+    false_idx = pool_vals["Bool"].index(False)
+    true_idx = pool_vals["Bool"].index(True)
+    default_idx = pool_vals["CName"].index("Default")
+    slide_idx = pool_vals["CName"].index("Slide")
+
+    if mode == "restore":
+        struct.pack_into("<I", buf, found[SLIDE_HEADING_KEY][1], true_idx)
+        for k in SLIDE_CAM_KEYS:
+            struct.pack_into("<I", buf, found[k][1], slide_idx)
+    elif mode == "v1":
+        struct.pack_into("<I", buf, found[SLIDE_HEADING_KEY][1], false_idx)
+        for k in SLIDE_CAM_KEYS:
+            struct.pack_into("<I", buf, found[k][1], slide_idx)
+    elif mode == "v2":
+        struct.pack_into("<I", buf, found[SLIDE_HEADING_KEY][1], true_idx)
+        for k in SLIDE_CAM_KEYS:
+            struct.pack_into("<I", buf, found[k][1], default_idx)
+    else:
+        raise SystemExit(f"Unknown mode: {mode}")
+
+    tmp_path = tdb_path + ".tmp"
+    with open(tmp_path, "wb") as f:
+        f.write(buf)
+    os.replace(tmp_path, tdb_path)
+
+    with open(tdb_path, "rb") as f:
+        verify_found, _ = parse_pools(f.read())
+    print_status(verify_found)
+
+
+def check_taps():
+    cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+
+    class CGEventTapInformation(ctypes.Structure):
+        _fields_ = [
+            ("eventTapID", ctypes.c_uint32),
+            ("tapPoint", ctypes.c_uint32),
+            ("options", ctypes.c_uint32),
+            ("eventsOfInterest", ctypes.c_uint64),
+            ("tappingProcess", ctypes.c_int32),
+            ("processBeingTapped", ctypes.c_int32),
+            ("enabled", ctypes.c_bool),
+            ("minUsecLatency", ctypes.c_float),
+            ("avgUsecLatency", ctypes.c_float),
+            ("maxUsecLatency", ctypes.c_float),
+        ]
+
+    count = ctypes.c_uint32(0)
+    cg.CGGetEventTapList(0, None, ctypes.byref(count))
+    arr = (CGEventTapInformation * count.value)()
+    cg.CGGetEventTapList(count.value, arr, ctypes.byref(count))
+
+    blocking = 0
+    print(f"Active CGEventTaps ({count.value} total):")
+    for i in range(count.value):
+        t = arr[i]
+        if not t.enabled:
+            continue
+        try:
+            comm = subprocess.check_output(
+                ["ps", "-p", str(t.tappingProcess), "-o", "comm="], text=True
+            ).strip()
+        except Exception:
+            comm = "?"
+        kind = "SYNC/BLOCKING" if t.options == 0 else "listen-only"
+        flag = "  <-- WARNING: can stall input under Game Mode!" if t.options == 0 else ""
+        if t.options == 0:
+            blocking += 1
+        print(
+            f"  PID {t.tappingProcess:5d} [{kind:13s}] mask=0x{t.eventsOfInterest:x} "
+            f"avg={t.avgUsecLatency/1000:.2f}ms max={t.maxUsecLatency/1000:.2f}ms  {comm}{flag}"
+        )
+    if blocking == 0:
+        print("\nOK: No synchronous blocking CGEventTaps active.")
+    else:
+        print(f"\nFound {blocking} synchronous blocking CGEventTap(s).")
+
+
+def main():
+    args = sys.argv[1:]
+    tdb_path = DEFAULT_TDB
+    if len(args) >= 2 and args[0] == "--file":
+        tdb_path = args[1]
+        args = args[2:]
+
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        sys.exit(0)
+
+    cmd = args[0].lower()
+    if cmd == "check-taps":
+        check_taps()
+    elif cmd == "status":
+        with open(tdb_path, "rb") as f:
+            found, _ = parse_pools(f.read())
+        print_status(found)
+    elif cmd in ("v1", "v2", "restore"):
+        apply_mode(tdb_path, cmd)
+    else:
+        print(f"Unknown command: {cmd}\n")
+        print(__doc__.strip())
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
