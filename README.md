@@ -27,6 +27,12 @@ cd cp2077-macos-input-fix
 ./install.sh
 ```
 
+If `/Applications/MonitorControl.app` is installed, `./install.sh` also compiles and installs **`gamemode-pause-monitorcontrol`** as a LaunchAgent (`com.tobiasbarthold.gamemode-pause-monitorcontrol`):
+- Zero-polling native C daemon using Darwin's `com.apple.system.game_mode_status_changed` notification.
+- Automatically quits `MonitorControl` the instant Apple Game Mode activates (eliminating its synchronous `KeyDown` `CGEventTap`).
+- Automatically relaunches `MonitorControl` in the background (`open -g`) 2 seconds after Game Mode deactivates (only if the daemon stopped it).
+- Logs to `~/Library/Logs/gamemode-pause-monitorcontrol.log`.
+
 ## Usage
 
 ```bash
